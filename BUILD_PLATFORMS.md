@@ -12,11 +12,17 @@ npm run dev      # Local development server on http://localhost:3000
 npm run build    # Outputs production bundle to dist/
 ```
 
-To deploy to Vercel:
-1. Import the repository into Vercel.
-2. Framework preset: **Vite**.
-3. Build command: `npm run build`
-4. Output directory: `dist`
+The repository includes `vercel.json` preconfigured for Vite (`buildCommand`, `outputDirectory`, SPA rewrites, and static asset caching).
+
+### Option A — Deploy via Vercel Dashboard (GitHub)
+1. Push this project to a GitHub repository.
+2. Go to [vercel.com/new](https://vercel.com/new) and import the repository.
+3. Click **Deploy** (Vercel automatically reads `vercel.json`).
+
+### Option B — Deploy via Vercel CLI
+```bash
+npx vercel --prod
+```
 
 ---
 

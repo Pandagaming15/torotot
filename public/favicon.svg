@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <rect width="64" height="64" rx="14" fill="#f0f2f6"/>
+  <!-- White diaphragm drum & perpendicular mouthpiece -->
+  <rect x="6" y="23" width="9" height="18" rx="3" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+  <rect x="8.5" y="40" width="4" height="8" rx="1.5" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/>
+  <rect x="14" y="29" width="7" height="6" rx="1.5" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+  <!-- Flared glossy red torotot cone & bell -->
+  <path d="M20 29.2 L42 25.5 C47.5 24.4 51.5 19.5 54 14.5 C55.2 12.2 57.5 13 57.5 16 L57.5 48 C57.5 51 55.2 51.8 54 49.5 C51.5 44.5 47.5 39.6 42 38.5 L20 34.8 Z" fill="#e62e36"/>
+  <path d="M23 30.8 L43 27.6 C46.5 27 49.8 24.5 52.5 20.5" stroke="#ff7a80" stroke-width="2" stroke-linecap="round" opacity="0.75"/>
+</svg>
