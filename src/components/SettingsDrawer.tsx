@@ -262,7 +262,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
           >
             <RefreshCw className="mt-0.5 h-3 w-3 shrink-0" />
             <span>
-              Real Torotot mode uses a built-in physical-modeling AudioWorklet simulating a slapping plastic Mylar diaphragm and hollow conical horn waveguide—zero downloads or uploads required. You can also switch to the FluidR3_GM Trumpet SoundFont in the Sound tab.
+              Real Torotot mode plays real bundled CC0 train horn, stadium gas air-horn, and deep jumbo horn recordings with seamless crossfade sustain looping and live pitch control.
             </span>
           </p>
         </section>

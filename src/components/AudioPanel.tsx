@@ -46,11 +46,11 @@ export const AudioPanel: React.FC<AudioPanelProps> = ({
       ? soundfontStatus === 'loading'
         ? 'Loading trumpet samples…'
         : soundfontStatus === 'error'
-          ? 'Offline — using Real Torotot'
+          ? 'Offline — using Real Horn'
           : soundfontStatus === 'ready'
             ? 'FluidR3_GM Trumpet ready'
             : ''
-      : 'Physical reed & cone waveguide';
+      : 'Real train & air horn audio';
 
   return (
     <div className="flex w-full flex-col gap-2.5">

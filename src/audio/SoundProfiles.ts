@@ -72,9 +72,9 @@ export const SOUND_PROFILE_EXTRAS: Record<SoundProfileId, TorototProfileExtra> =
 export const SOUND_PROFILES: SoundProfileSpec[] = [
   {
     id: 'classic',
-    label: 'Classic Torotot',
-    description: 'Authentic bright, raspy Filipino plastic party-horn honk',
-    baseFrequency: 554.37, // C#5 — unmistakable handheld plastic torotot pitch!
+    label: 'Train Horn',
+    description: 'Deep, loud multi-tone modern train horn blast',
+    baseFrequency: 364,
     harmonics: buildReedPulseHarmonics(0.19, 28, 0.26),
     detuneRatio: 1.013,
     detuneGain: 0.34,
@@ -96,9 +96,9 @@ export const SOUND_PROFILES: SoundProfileSpec[] = [
   },
   {
     id: 'high',
-    label: 'High Squeaky',
-    description: 'Smaller high-pitched toy horn for loud fiesta blasts',
-    baseFrequency: 739.99, // F#5
+    label: 'Air Horn',
+    description: 'Loud, roaring stadium gas air-horn blast',
+    baseFrequency: 410,
     harmonics: buildReedPulseHarmonics(0.16, 24, 0.24),
     detuneRatio: 1.015,
     detuneGain: 0.3,
@@ -120,9 +120,9 @@ export const SOUND_PROFILES: SoundProfileSpec[] = [
   },
   {
     id: 'low',
-    label: 'Big Jumbo',
-    description: 'Deeper, heavier honking New Year torotot with loud rattle',
-    baseFrequency: 349.23, // F4
+    label: 'Deep Jumbo',
+    description: 'Massive deep booming fog & jumbo horn',
+    baseFrequency: 308,
     harmonics: buildReedPulseHarmonics(0.24, 32, 0.2),
     detuneRatio: 1.011,
     detuneGain: 0.42,
@@ -144,9 +144,9 @@ export const SOUND_PROFILES: SoundProfileSpec[] = [
   },
   {
     id: 'festive',
-    label: 'Party Toots',
-    description: 'Rhythmic New Year street toot-toot-toot bursts',
-    baseFrequency: 622.25, // Eb5
+    label: 'Party Blasts',
+    description: 'Rhythmic New Year air-horn bursts',
+    baseFrequency: 410,
     harmonics: buildReedPulseHarmonics(0.18, 26, 0.24),
     detuneRatio: 1.014,
     detuneGain: 0.36,
