@@ -1,0 +1,6 @@
+{
+  "name": "Torotot Simulator",
+  "description": "Interactive 3D Filipino plastic torotot simulator with realistic geometry, procedural Web Audio synthesis, blowing airflow effects, and festive New Year mode.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
