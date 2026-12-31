@@ -5,6 +5,10 @@ import {
   rampTo,
 } from './AudioEnvelope';
 import { RealTorototSampler, type LoadedSample } from './RealTorototSampler';
+import {
+  buildStereoImpulseResponse,
+  REVERB_PRESET_MAP,
+} from './ReverbEngine';
 import { SOUND_PROFILE_EXTRAS, SOUND_PROFILE_MAP } from './SoundProfiles';
 import {
   TOROTOT_WORKLET_CODE,
@@ -17,6 +21,9 @@ import {
 } from './TrumpetSoundFont';
 import type {
   AudioEngineMode,
+  BlastPatternId,
+  ChordModeId,
+  ReverbPresetId,
   SoundProfileId,
   SoundProfileSpec,
 } from '../types/torotot';
@@ -26,19 +33,27 @@ export interface TorototAudioState {
   intensity: number; // 0..1 smoothed envelope level for visual sync
   currentPitchHz: number;
   blowingDuration: number;
+  blastNonce: number; // increments on every horn blast onset for shockwave rings
+}
+
+interface GrainEntry {
+  source: AudioBufferSourceNode;
+  gain: GainNode;
+  detuneOffsetSt: number;
 }
 
 interface RealHornSession {
   kind: 'real';
   busGain: GainNode;
   presenceFilter: BiquadFilterNode;
-  activeSources: Set<{ source: AudioBufferSourceNode; gain: GainNode }>;
+  activeSources: Set<GrainEntry>;
   loopTimer: number | null;
   tootTimer: number | null;
   stopped: boolean;
   loaded: LoadedSample;
   baseSemitoneOffset: number;
   tootIntervalMs: number;
+  chordMode: ChordModeId;
 }
 
 interface FallbackSynthNodes {
@@ -54,7 +69,8 @@ interface FallbackSynthNodes {
 
 interface SoundFontVoiceNodes {
   kind: 'soundfont';
-  source: AudioBufferSourceNode;
+  sources: AudioBufferSourceNode[];
+  offsetsSt: number[];
   sampleMidi: number;
   lfoOsc: OscillatorNode;
   driftOsc: OscillatorNode;
@@ -67,20 +83,63 @@ interface SoundFontVoiceNodes {
 
 type ActiveVoice = RealHornSession | FallbackSynthNodes | SoundFontVoiceNodes;
 
+/** Classic 3-chime freight locomotive triad intervals (Nathan K3LA inspired) */
+const FREIGHT_CHORD_VOICINGS: Array<{ semitones: number; gain: number }> = [
+  { semitones: 0, gain: 0.72 },
+  { semitones: 4, gain: 0.44 },
+  { semitones: 7, gain: 0.36 },
+];
+
+const SINGLE_VOICING: Array<{ semitones: number; gain: number }> = [
+  { semitones: 0, gain: 1.0 },
+];
+
+/** Timed horn blast sequences (ms) */
+const BLAST_PATTERNS: Record<BlastPatternId, Array<{ onMs: number; offMs: number }>> = {
+  double: [
+    { onMs: 220, offMs: 120 },
+    { onMs: 280, offMs: 0 },
+  ],
+  // Authentic railroad crossing pattern: long, long, short, long (— — • —)
+  crossing: [
+    { onMs: 650, offMs: 240 },
+    { onMs: 650, offMs: 240 },
+    { onMs: 230, offMs: 180 },
+    { onMs: 920, offMs: 0 },
+  ],
+  fanfare: [
+    { onMs: 145, offMs: 85 },
+    { onMs: 145, offMs: 85 },
+    { onMs: 460, offMs: 0 },
+  ],
+};
+
 /**
- * Realistic Filipino Plastic Torotot Web Audio Engine.
+ * Realistic Filipino Torotot & Train Horn Web Audio Engine.
  *
- * Primary ('synth' / "Real Torotot") mode plays bundled 44.1 kHz CC0
- * studio-recorded horn samples with seamless equal-power crossfade sustain
- * looping, real attack transients, rhythmic street-toot cadence in Party Toots
- * mode, subtle horn presence EQ, and natural release pitch sag.
- *
- * Secondary ('soundfont' / "Trumpet") mode plays the FluidR3_GM Trumpet SoundFont.
+ * Mastering chain tuned for phone, laptop, and external speakers:
+ *   voices -> sourceBus -> bassShelf (135 Hz) -> speakerSoftener (5.8 kHz)
+ *     ├─ dryGain ───────────────────────────────────────────────┐
+ *     ├─ reverbHP -> reverbLP -> ConvolverNode -> wetGain ──────┼─> compressor -> masterGain -> limiter -> analyser -> out
+ *     └─ echoDelay (245ms) <-> echoDamp <-> echoFeedback -> wet ┘
  */
 export class TorototAudioEngine {
   private ctx: AudioContext | null = null;
-  private masterGain: GainNode | null = null;
+  private sourceBus: GainNode | null = null;
+  private bassShelf: BiquadFilterNode | null = null;
+  private speakerSoftener: BiquadFilterNode | null = null;
+  private dryGain: GainNode | null = null;
+  private reverbInput: GainNode | null = null;
+  private reverbHp: BiquadFilterNode | null = null;
+  private reverbLp: BiquadFilterNode | null = null;
+  private convolver: ConvolverNode | null = null;
+  private wetGain: GainNode | null = null;
+  private echoDelay: DelayNode | null = null;
+  private echoFeedback: GainNode | null = null;
+  private echoWet: GainNode | null = null;
   private compressor: DynamicsCompressorNode | null = null;
+  private limiter: DynamicsCompressorNode | null = null;
+  private masterGain: GainNode | null = null;
   private analyser: AnalyserNode | null = null;
   private timeDomainData: Float32Array<ArrayBuffer> | null = null;
   private noiseBuffer: AudioBuffer | null = null;
@@ -96,20 +155,45 @@ export class TorototAudioEngine {
 
   private periodicWaveCache = new Map<SoundProfileId, PeriodicWave>();
   private curveCache = new Map<SoundProfileId, Float32Array<ArrayBuffer>>();
+  private impulseCache = new Map<ReverbPresetId, AudioBuffer>();
 
   private activeVoice: ActiveVoice | null = null;
+  private patternTimers: number[] = [];
+  private activePattern: BlastPatternId | null = null;
+  private patternListeners = new Set<(pattern: BlastPatternId | null) => void>();
+
   private engineMode: AudioEngineMode = 'synth';
   private profileId: SoundProfileId = 'classic';
+  private reverbPreset: ReverbPresetId = 'street';
+  private reverbMix = 0.34;
+  private bassBoostDb = 3.5;
+  private echoEnabled = false;
+  private chordMode: ChordModeId = 'single';
   private volume = 0.82;
   private pitchSemitones = 0;
   private muted = false;
   private isBlowing = false;
   private blowStartPerf = 0;
   private lastIntensity = 0;
+  private blastNonce = 0;
   private disposed = false;
 
   public onSoundFontStatus(cb: (status: SoundFontStatus) => void): () => void {
     return this.soundFont.onStatusChange(cb);
+  }
+
+  public onPatternChange(cb: (pattern: BlastPatternId | null) => void): () => void {
+    this.patternListeners.add(cb);
+    cb(this.activePattern);
+    return () => {
+      this.patternListeners.delete(cb);
+    };
+  }
+
+  private setActivePattern(next: BlastPatternId | null): void {
+    if (this.activePattern === next) return;
+    this.activePattern = next;
+    this.patternListeners.forEach((cb) => cb(next));
   }
 
   public getSoundFontStatus(): SoundFontStatus {
@@ -125,6 +209,38 @@ export class TorototAudioEngine {
     }
   }
 
+  private getOrBuildImpulse(ctx: AudioContext, preset: ReverbPresetId): AudioBuffer | null {
+    if (preset === 'off') return null;
+    const cached = this.impulseCache.get(preset);
+    if (cached && cached.sampleRate === ctx.sampleRate) return cached;
+    const built = buildStereoImpulseResponse(ctx, preset);
+    if (built) this.impulseCache.set(preset, built);
+    return built;
+  }
+
+  private updateReverbRouting(immediate = false): void {
+    const ctx = this.ctx;
+    if (!ctx || !this.wetGain || !this.dryGain || !this.reverbLp || !this.reverbHp) return;
+    const now = ctx.currentTime;
+    const spec = REVERB_PRESET_MAP[this.reverbPreset];
+    const effectiveWet = this.reverbPreset === 'off' ? 0 : this.reverbMix;
+
+    // Equal-power-ish wet/dry balance keeping horn loud and clear on small speakers
+    const targetDry = 1 - effectiveWet * 0.24;
+    const targetWet = effectiveWet * 0.72;
+
+    if (immediate) {
+      this.dryGain.gain.setValueAtTime(targetDry, now);
+      this.wetGain.gain.setValueAtTime(targetWet, now);
+    } else {
+      expApproach(this.dryGain.gain, targetDry, now, 0.035);
+      expApproach(this.wetGain.gain, targetWet, now, 0.035);
+    }
+
+    this.reverbLp.frequency.setTargetAtTime(spec.dampingHz, now, 0.03);
+    this.reverbHp.frequency.setTargetAtTime(spec.highpassHz, now, 0.03);
+  }
+
   private ensureContext(shouldResume = true): AudioContext | null {
     if (this.disposed || typeof window === 'undefined') return null;
 
@@ -135,31 +251,129 @@ export class TorototAudioEngine {
       if (!AudioCtx) return null;
 
       const ctx = new AudioCtx({ latencyHint: 'interactive' });
+
+      // Voice input bus feeding speaker EQ + dry/reverb/echo sends
+      const sourceBus = ctx.createGain();
+      sourceBus.gain.value = 1.0;
+
+      // Low-shelf speaker fullness boost (gives phone/laptop speakers chesty punch)
+      const bassShelf = ctx.createBiquadFilter();
+      bassShelf.type = 'lowshelf';
+      bassShelf.frequency.value = 140;
+      bassShelf.gain.value = this.bassBoostDb;
+
+      // Gentle upper-treble softener prevents harsh speaker fizz on loud horns
+      const speakerSoftener = ctx.createBiquadFilter();
+      speakerSoftener.type = 'highshelf';
+      speakerSoftener.frequency.value = 5800;
+      speakerSoftener.gain.value = -2.2;
+
+      const dryGain = ctx.createGain();
+      dryGain.gain.value = 1.0;
+
+      // Stereo convolution reverb bus
+      const reverbInput = ctx.createGain();
+      reverbInput.gain.value = 1.0;
+      const reverbHp = ctx.createBiquadFilter();
+      reverbHp.type = 'highpass';
+      reverbHp.frequency.value = REVERB_PRESET_MAP[this.reverbPreset].highpassHz;
+      const reverbLp = ctx.createBiquadFilter();
+      reverbLp.type = 'lowpass';
+      reverbLp.frequency.value = REVERB_PRESET_MAP[this.reverbPreset].dampingHz;
+
+      const convolver = ctx.createConvolver();
+      convolver.normalize = false;
+      const ir = this.getOrBuildImpulse(ctx, this.reverbPreset);
+      if (ir) convolver.buffer = ir;
+
+      const wetGain = ctx.createGain();
+      wetGain.gain.value = this.reverbPreset === 'off' ? 0 : this.reverbMix * 0.72;
+
+      // Optional warm valley slapback echo
+      const echoDelay = ctx.createDelay(1.0);
+      echoDelay.delayTime.value = 0.26;
+      const echoDamp = ctx.createBiquadFilter();
+      echoDamp.type = 'lowpass';
+      echoDamp.frequency.value = 2100;
+      const echoFeedback = ctx.createGain();
+      echoFeedback.gain.value = this.echoEnabled ? 0.36 : 0;
+      const echoWet = ctx.createGain();
+      echoWet.gain.value = this.echoEnabled ? 0.28 : 0;
+
+      // Glue compressor for big horn energy
       const compressor = ctx.createDynamicsCompressor();
-      compressor.threshold.value = -10;
-      compressor.knee.value = 12;
-      compressor.ratio.value = 5;
-      compressor.attack.value = 0.004;
-      compressor.release.value = 0.09;
+      compressor.threshold.value = -12;
+      compressor.knee.value = 14;
+      compressor.ratio.value = 4.5;
+      compressor.attack.value = 0.005;
+      compressor.release.value = 0.11;
 
       const masterGain = ctx.createGain();
-      masterGain.gain.value = this.muted ? 0 : this.volume * 0.88;
+      masterGain.gain.value = this.muted ? 0 : this.volume * 0.92;
+
+      // Brickwall safety limiter prevents speaker clipping with stacked chords + reverb
+      const limiter = ctx.createDynamicsCompressor();
+      limiter.threshold.value = -1.5;
+      limiter.knee.value = 2;
+      limiter.ratio.value = 18;
+      limiter.attack.value = 0.001;
+      limiter.release.value = 0.05;
 
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 256;
       analyser.smoothingTimeConstant = 0.55;
 
+      // Connect mastering graph
+      sourceBus.connect(bassShelf);
+      bassShelf.connect(speakerSoftener);
+
+      // Dry path
+      speakerSoftener.connect(dryGain);
+      dryGain.connect(compressor);
+
+      // Reverb send path
+      speakerSoftener.connect(reverbInput);
+      reverbInput.connect(reverbHp);
+      reverbHp.connect(reverbLp);
+      reverbLp.connect(convolver);
+      convolver.connect(wetGain);
+      wetGain.connect(compressor);
+
+      // Echo send path
+      speakerSoftener.connect(echoDelay);
+      echoDelay.connect(echoDamp);
+      echoDamp.connect(echoFeedback);
+      echoFeedback.connect(echoDelay);
+      echoDamp.connect(echoWet);
+      echoWet.connect(compressor);
+
+      // Output bus
       compressor.connect(masterGain);
-      masterGain.connect(analyser);
+      masterGain.connect(limiter);
+      limiter.connect(analyser);
       analyser.connect(ctx.destination);
 
       this.ctx = ctx;
+      this.sourceBus = sourceBus;
+      this.bassShelf = bassShelf;
+      this.speakerSoftener = speakerSoftener;
+      this.dryGain = dryGain;
+      this.reverbInput = reverbInput;
+      this.reverbHp = reverbHp;
+      this.reverbLp = reverbLp;
+      this.convolver = convolver;
+      this.wetGain = wetGain;
+      this.echoDelay = echoDelay;
+      this.echoFeedback = echoFeedback;
+      this.echoWet = echoWet;
       this.compressor = compressor;
+      this.limiter = limiter;
       this.masterGain = masterGain;
       this.analyser = analyser;
       this.timeDomainData = new Float32Array(new ArrayBuffer(analyser.fftSize * 4));
       this.noiseBuffer = createBreathNoiseBuffer(ctx);
 
+      this.updateReverbRouting(true);
       void this.realSampler.loadAll(ctx);
     }
 
@@ -187,13 +401,13 @@ export class TorototAudioEngine {
         const url = URL.createObjectURL(blob);
         this.workletBlobUrl = url;
         await ctx.audioWorklet.addModule(url);
-        if (this.disposed || !this.compressor) return false;
+        if (this.disposed || !this.sourceBus) return false;
         const node = new AudioWorkletNode(ctx, TOROTOT_WORKLET_NAME, {
           numberOfInputs: 0,
           numberOfOutputs: 1,
           outputChannelCount: [1],
         });
-        node.connect(this.compressor);
+        node.connect(this.sourceBus);
         this.workletNode = node;
         return true;
       } catch {
@@ -245,7 +459,49 @@ export class TorototAudioEngine {
   public setProfile(profileId: SoundProfileId): void {
     this.profileId = profileId;
     if (!this.ctx || !this.isBlowing) return;
-    // Seamlessly restart voice on profile change while holding for instant auditioning
+    this.stopVoiceImmediate();
+    this.isBlowing = false;
+    this.startBlowing();
+  }
+
+  public setReverbPreset(preset: ReverbPresetId): void {
+    this.reverbPreset = preset;
+    if (!this.ctx || !this.convolver) return;
+    if (preset === 'off') {
+      this.updateReverbRouting();
+      return;
+    }
+    const ir = this.getOrBuildImpulse(this.ctx, preset);
+    if (ir) {
+      this.convolver.buffer = ir;
+    }
+    this.updateReverbRouting();
+  }
+
+  public setReverbMix(mix: number): void {
+    this.reverbMix = Math.max(0, Math.min(1, mix));
+    this.updateReverbRouting();
+  }
+
+  public setBassBoostDb(db: number): void {
+    this.bassBoostDb = Math.max(0, Math.min(7, db));
+    if (this.bassShelf && this.ctx) {
+      expApproach(this.bassShelf.gain, this.bassBoostDb, this.ctx.currentTime, 0.03);
+    }
+  }
+
+  public setEchoEnabled(enabled: boolean): void {
+    this.echoEnabled = enabled;
+    if (this.ctx && this.echoFeedback && this.echoWet) {
+      const now = this.ctx.currentTime;
+      expApproach(this.echoFeedback.gain, enabled ? 0.36 : 0, now, 0.04);
+      expApproach(this.echoWet.gain, enabled ? 0.28 : 0, now, 0.04);
+    }
+  }
+
+  public setChordMode(mode: ChordModeId): void {
+    this.chordMode = mode;
+    if (!this.ctx || !this.isBlowing) return;
     this.stopVoiceImmediate();
     this.isBlowing = false;
     this.startBlowing();
@@ -256,7 +512,7 @@ export class TorototAudioEngine {
     if (this.masterGain && this.ctx) {
       expApproach(
         this.masterGain.gain,
-        this.muted ? 0 : this.volume * 0.88,
+        this.muted ? 0 : this.volume * 0.92,
         this.ctx.currentTime,
         0.025
       );
@@ -268,7 +524,7 @@ export class TorototAudioEngine {
     if (this.masterGain && this.ctx) {
       expApproach(
         this.masterGain.gain,
-        this.muted ? 0 : this.volume * 0.88,
+        this.muted ? 0 : this.volume * 0.92,
         this.ctx.currentTime,
         0.02
       );
@@ -284,15 +540,20 @@ export class TorototAudioEngine {
     if (!voice) return;
 
     if (voice.kind === 'real') {
-      const rate = Math.pow(2, (voice.baseSemitoneOffset + this.pitchSemitones) / 12);
-      voice.activeSources.forEach(({ source }) => {
+      voice.activeSources.forEach(({ source, detuneOffsetSt }) => {
+        const rate = Math.pow(
+          2,
+          (voice.baseSemitoneOffset + this.pitchSemitones + detuneOffsetSt) / 12
+        );
         source.playbackRate.setTargetAtTime(rate, now, 0.025);
       });
     } else if (voice.kind === 'soundfont') {
       const baseFreq = this.computeTargetFreq(SOUND_PROFILE_MAP[this.profileId]);
       const targetMidi = freqToMidi(baseFreq);
-      const rate = Math.pow(2, (targetMidi - voice.sampleMidi) / 12);
-      voice.source.playbackRate.setTargetAtTime(rate, now, 0.03);
+      voice.sources.forEach((src, idx) => {
+        const rate = Math.pow(2, (targetMidi + voice.offsetsSt[idx] - voice.sampleMidi) / 12);
+        src.playbackRate.setTargetAtTime(rate, now, 0.03);
+      });
     } else {
       const baseFreq = this.computeTargetFreq(SOUND_PROFILE_MAP[this.profileId]);
       voice.mainOsc.frequency.setTargetAtTime(baseFreq, now, 0.025);
@@ -308,9 +569,10 @@ export class TorototAudioEngine {
     if (this.disposed || this.isBlowing) return;
     this.isBlowing = true;
     this.blowStartPerf = performance.now();
+    this.blastNonce += 1;
 
     const ctx = this.ensureContext(true);
-    if (!ctx || !this.compressor || !this.noiseBuffer) return;
+    if (!ctx || !this.sourceBus || !this.noiseBuffer) return;
 
     this.stopVoiceImmediate();
 
@@ -328,7 +590,7 @@ export class TorototAudioEngine {
           cached.sample.midi,
           cached.sample.loopStart,
           cached.sample.loopEnd,
-          cached.playbackRate
+          targetMidi
         );
         if (Math.abs(cached.sample.midi - targetMidi) >= 1) {
           void this.soundFont.decodeMidi(ctx, targetMidi);
@@ -338,14 +600,21 @@ export class TorototAudioEngine {
       void this.soundFont.load(ctx);
     }
 
-    // Primary mode: real studio-recorded CC0 party horn sample with crossfade sustain!
+    // Primary mode: real studio-recorded CC0 train & air horn samples with crossfade sustain
     const pick = this.realSampler.getSampleForProfile(this.profileId);
     if (pick) {
-      this.startRealHornSession(ctx, pick.loaded, pick.mapping.pitchOffsetSt, pick.mapping.presenceDb, pick.mapping.tootIntervalMs);
+      this.startRealHornSession(
+        ctx,
+        pick.loaded,
+        pick.mapping.pitchOffsetSt,
+        pick.mapping.presenceDb,
+        pick.mapping.tootIntervalMs,
+        this.chordMode
+      );
       return;
     }
 
-    // While local MP3 finishes decoding on the very first tap (<50ms), start cleanly
+    // While local MP3 finishes decoding on first tap (<50ms), start cleanly
     void this.realSampler.loadAll(ctx).then((ok) => {
       if (ok && this.isBlowing && this.engineMode === 'synth' && this.activeVoice?.kind !== 'real') {
         this.stopVoiceImmediate();
@@ -356,7 +625,8 @@ export class TorototAudioEngine {
             nextPick.loaded,
             nextPick.mapping.pitchOffsetSt,
             nextPick.mapping.presenceDb,
-            nextPick.mapping.tootIntervalMs
+            nextPick.mapping.tootIntervalMs,
+            this.chordMode
           );
         }
       }
@@ -367,16 +637,18 @@ export class TorototAudioEngine {
 
   /**
    * Plays a real recorded horn MP3 starting with the genuine breath attack, then
-   * seamlessly crossfade-loops the steady middle sustain zone with zero clicks!
+   * seamlessly crossfade-loops the steady middle sustain zone with zero clicks.
+   * Supports 3-tone Nathan K3LA-inspired freight chord layering.
    */
   private startRealHornSession(
     ctx: AudioContext,
     loaded: LoadedSample,
     pitchOffsetSt: number,
     presenceDb: number,
-    tootIntervalMs: number
+    tootIntervalMs: number,
+    chordMode: ChordModeId
   ): void {
-    if (!this.compressor) return;
+    if (!this.sourceBus) return;
 
     const busGain = ctx.createGain();
     busGain.gain.setValueAtTime(0.0001, ctx.currentTime);
@@ -390,7 +662,7 @@ export class TorototAudioEngine {
     presenceFilter.gain.value = presenceDb;
 
     busGain.connect(presenceFilter);
-    presenceFilter.connect(this.compressor);
+    presenceFilter.connect(this.sourceBus);
 
     const session: RealHornSession = {
       kind: 'real',
@@ -403,60 +675,83 @@ export class TorototAudioEngine {
       loaded,
       baseSemitoneOffset: pitchOffsetSt,
       tootIntervalMs,
+      chordMode,
     };
     this.activeVoice = session;
 
-    const spawnGrain = (startOffset: number, fadeInSec: number, maxDurSec: number | null) => {
-      if (session.stopped || this.disposed) return;
+    const voicings = chordMode === 'freight' ? FREIGHT_CHORD_VOICINGS : SINGLE_VOICING;
+
+    const spawnChordBurst = (
+      startOffset: number,
+      fadeInSec: number,
+      maxDurSec: number | null
+    ): GrainEntry[] => {
+      if (session.stopped || this.disposed) return [];
       const now = ctx.currentTime;
-      const rate = Math.pow(2, (session.baseSemitoneOffset + this.pitchSemitones) / 12);
+      const entries: GrainEntry[] = [];
 
-      const src = ctx.createBufferSource();
-      src.buffer = loaded.buffer;
-      src.playbackRate.setValueAtTime(rate, now);
+      voicings.forEach((v, idx) => {
+        const rate = Math.pow(
+          2,
+          (session.baseSemitoneOffset + this.pitchSemitones + v.semitones) / 12
+        );
+        const src = ctx.createBufferSource();
+        src.buffer = loaded.buffer;
+        src.playbackRate.setValueAtTime(rate, now);
 
-      const g = ctx.createGain();
-      if (fadeInSec > 0.005) {
-        g.gain.setValueAtTime(0.0001, now);
-        g.gain.linearRampToValueAtTime(1.0, now + fadeInSec);
-      } else {
-        g.gain.setValueAtTime(1.0, now);
-      }
-
-      src.connect(g);
-      g.connect(busGain);
-
-      const entry = { source: src, gain: g };
-      session.activeSources.add(entry);
-      src.onended = () => {
-        session.activeSources.delete(entry);
-        try {
-          src.disconnect();
-          g.disconnect();
-        } catch {
-          // Ignore
+        const g = ctx.createGain();
+        const targetGain = v.gain;
+        if (fadeInSec > 0.005) {
+          g.gain.setValueAtTime(0.0001, now);
+          g.gain.linearRampToValueAtTime(targetGain, now + fadeInSec);
+        } else {
+          g.gain.setValueAtTime(targetGain, now);
         }
-      };
 
-      if (maxDurSec !== null) {
-        const fadeOutStart = now + Math.max(0.04, maxDurSec - 0.09);
-        g.gain.setValueAtTime(1.0, fadeOutStart);
-        g.gain.linearRampToValueAtTime(0.0001, now + maxDurSec);
-        src.start(now, startOffset, maxDurSec + 0.02);
-      } else {
-        src.start(now, startOffset);
-      }
+        src.connect(g);
+        g.connect(busGain);
 
-      return entry;
+        const entry: GrainEntry = { source: src, gain: g, detuneOffsetSt: v.semitones };
+        session.activeSources.add(entry);
+        src.onended = () => {
+          session.activeSources.delete(entry);
+          try {
+            src.disconnect();
+            g.disconnect();
+          } catch {
+            // Ignore
+          }
+        };
+
+        // Slight stagger on freight chord notes (0ms, 11ms, 23ms) mimics multi-bell air manifold delay
+        const staggerSec = chordMode === 'freight' ? idx * 0.011 : 0;
+        const clampedOffset = Math.min(startOffset, Math.max(0, loaded.buffer.duration - 0.1));
+
+        if (maxDurSec !== null) {
+          const fadeOutStart = now + staggerSec + Math.max(0.04, maxDurSec - 0.09);
+          g.gain.setValueAtTime(targetGain, fadeOutStart);
+          g.gain.linearRampToValueAtTime(0.0001, now + staggerSec + maxDurSec);
+          src.start(now + staggerSec, clampedOffset, maxDurSec + 0.02);
+        } else {
+          src.start(now + staggerSec, clampedOffset);
+        }
+        entries.push(entry);
+      });
+
+      return entries;
     };
 
     if (tootIntervalMs > 0) {
       // Rhythmic New Year street toot-toot-toot using real attack bursts!
       const fireToot = () => {
         if (session.stopped || this.disposed) return;
-        const rate = Math.pow(2, (session.baseSemitoneOffset + this.pitchSemitones) / 12);
-        const durSec = Math.min(loaded.buffer.duration / rate - 0.02, 0.21);
-        spawnGrain(0, 0.008, durSec);
+        this.blastNonce += 1;
+        const maxChordRate = Math.pow(
+          2,
+          (session.baseSemitoneOffset + this.pitchSemitones + (chordMode === 'freight' ? 7 : 0)) / 12
+        );
+        const durSec = Math.min(loaded.buffer.duration / maxChordRate - 0.02, 0.21);
+        spawnChordBurst(0, 0.008, Math.max(0.08, durSec));
         session.tootTimer = window.setTimeout(fireToot, tootIntervalMs);
       };
       fireToot();
@@ -464,12 +759,14 @@ export class TorototAudioEngine {
     }
 
     // Continuous realistic horn sustain using overlapping crossfade grains
+    // Use the highest harmonic rate to bound loop timer safely so no chord voice runs out of buffer!
     const fadeOverlapSec = 0.11;
-    const playRateNow = Math.pow(2, (pitchOffsetSt + this.pitchSemitones) / 12);
-    const firstGrainDur = (loaded.spec.loopEnd - 0.0) / playRateNow;
-    const sustainSpanSec = (loaded.spec.loopEnd - loaded.spec.loopStart) / playRateNow;
+    const highestOffset = chordMode === 'freight' ? 7 : 0;
+    const fastestRate = Math.pow(2, (pitchOffsetSt + this.pitchSemitones + highestOffset) / 12);
+    const firstGrainDur = loaded.spec.loopEnd / fastestRate;
+    const sustainSpanSec = (loaded.spec.loopEnd - loaded.spec.loopStart) / fastestRate;
 
-    let currentEntry = spawnGrain(0, 0, null);
+    let currentEntries = spawnChordBurst(0, 0, null);
 
     const scheduleNextCrossfade = (delaySec: number) => {
       const delayMs = Math.max(60, (delaySec - fadeOverlapSec) * 1000);
@@ -477,20 +774,20 @@ export class TorototAudioEngine {
         if (session.stopped || this.disposed) return;
         const now = ctx.currentTime;
 
-        // Crossfade old grain out smoothly while new grain fades in from loopStart
-        if (currentEntry) {
-          const prev = currentEntry;
-          prev.gain.gain.cancelScheduledValues(now);
-          prev.gain.gain.setValueAtTime(prev.gain.gain.value, now);
-          prev.gain.gain.linearRampToValueAtTime(0.0001, now + fadeOverlapSec);
-          try {
-            prev.source.stop(now + fadeOverlapSec + 0.02);
-          } catch {
-            // Ignore
+        if (currentEntries.length > 0) {
+          for (const prev of currentEntries) {
+            prev.gain.gain.cancelScheduledValues(now);
+            prev.gain.gain.setValueAtTime(Math.max(0.0001, prev.gain.gain.value), now);
+            prev.gain.gain.linearRampToValueAtTime(0.0001, now + fadeOverlapSec);
+            try {
+              prev.source.stop(now + fadeOverlapSec + 0.02);
+            } catch {
+              // Ignore
+            }
           }
         }
 
-        currentEntry = spawnGrain(loaded.spec.loopStart, fadeOverlapSec, null);
+        currentEntries = spawnChordBurst(loaded.spec.loopStart, fadeOverlapSec, null);
         scheduleNextCrossfade(sustainSpanSec);
       }, delayMs);
     };
@@ -505,17 +802,14 @@ export class TorototAudioEngine {
     sampleMidi: number,
     loopStart: number,
     loopEnd: number,
-    playbackRate: number
+    targetMidi: number
   ): void {
-    if (!this.compressor || !this.noiseBuffer) return;
+    if (!this.sourceBus || !this.noiseBuffer) return;
     const now = ctx.currentTime;
 
-    const source = ctx.createBufferSource();
-    source.buffer = buffer;
-    source.loop = true;
-    source.loopStart = loopStart;
-    source.loopEnd = loopEnd;
-    source.playbackRate.setValueAtTime(playbackRate, now);
+    const voicings = this.chordMode === 'freight' ? FREIGHT_CHORD_VOICINGS : SINGLE_VOICING;
+    const sources: AudioBufferSourceNode[] = [];
+    const offsetsSt: number[] = [];
 
     const lfoOsc = ctx.createOscillator();
     lfoOsc.type = 'sine';
@@ -523,7 +817,6 @@ export class TorototAudioEngine {
     const lfoGain = ctx.createGain();
     lfoGain.gain.value = 12;
     lfoOsc.connect(lfoGain);
-    lfoGain.connect(source.detune);
 
     const driftOsc = ctx.createOscillator();
     driftOsc.type = 'triangle';
@@ -531,7 +824,6 @@ export class TorototAudioEngine {
     const driftGain = ctx.createGain();
     driftGain.gain.value = 9;
     driftOsc.connect(driftGain);
-    driftGain.connect(source.detune);
 
     const breathSource = ctx.createBufferSource();
     breathSource.buffer = this.noiseBuffer;
@@ -553,21 +845,40 @@ export class TorototAudioEngine {
     envGain.gain.linearRampToValueAtTime(1.12, now + 0.018);
     envGain.gain.exponentialRampToValueAtTime(1.0, now + 0.12);
 
-    source.connect(lowpass);
+    voicings.forEach((v) => {
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+      source.loop = true;
+      source.loopStart = loopStart;
+      source.loopEnd = loopEnd;
+      const rate = Math.pow(2, (targetMidi + v.semitones - sampleMidi) / 12);
+      source.playbackRate.setValueAtTime(rate, now);
+      lfoGain.connect(source.detune);
+      driftGain.connect(source.detune);
+
+      const g = ctx.createGain();
+      g.gain.value = v.gain;
+      source.connect(g);
+      g.connect(lowpass);
+      source.start(now, 0);
+      sources.push(source);
+      offsetsSt.push(v.semitones);
+    });
+
     breathSource.connect(breathFilter);
     breathFilter.connect(breathGain);
     breathGain.connect(lowpass);
     lowpass.connect(envGain);
-    envGain.connect(this.compressor);
+    envGain.connect(this.sourceBus);
 
-    source.start(now, 0);
     lfoOsc.start(now);
     driftOsc.start(now);
     breathSource.start(now);
 
     this.activeVoice = {
       kind: 'soundfont',
-      source,
+      sources,
+      offsetsSt,
       sampleMidi,
       lfoOsc,
       driftOsc,
@@ -584,7 +895,7 @@ export class TorototAudioEngine {
     profile: SoundProfileSpec,
     baseFreq: number
   ): void {
-    if (!this.compressor) return;
+    if (!this.sourceBus) return;
     const now = ctx.currentTime;
     const extra = SOUND_PROFILE_EXTRAS[profile.id];
 
@@ -627,7 +938,7 @@ export class TorototAudioEngine {
     shaper.connect(lowpass);
     lowpass.connect(buzzVca);
     buzzVca.connect(envGain);
-    envGain.connect(this.compressor);
+    envGain.connect(this.sourceBus);
 
     mainOsc.start(now);
     subOsc.start(now);
@@ -661,7 +972,7 @@ export class TorototAudioEngine {
       if (voice.loopTimer !== null) window.clearTimeout(voice.loopTimer);
       if (voice.tootTimer !== null) window.clearTimeout(voice.tootTimer);
 
-      const rel = 0.095;
+      const rel = 0.11;
       voice.busGain.gain.cancelScheduledValues(now);
       voice.busGain.gain.setValueAtTime(Math.max(0.0001, voice.busGain.gain.value), now);
       voice.busGain.gain.exponentialRampToValueAtTime(0.0001, now + rel);
@@ -685,17 +996,19 @@ export class TorototAudioEngine {
         } catch {
           // Ignore
         }
-      }, 180);
+      }, 200);
       return;
     }
 
     const rel = voice.kind === 'soundfont' ? 0.13 : SOUND_PROFILE_MAP[this.profileId].releaseTime;
 
     if (voice.kind === 'soundfont') {
-      const curr = voice.source.playbackRate.value;
-      voice.source.playbackRate.cancelScheduledValues(now);
-      voice.source.playbackRate.setValueAtTime(curr, now);
-      voice.source.playbackRate.exponentialRampToValueAtTime(curr * 0.94, now + rel);
+      voice.sources.forEach((src) => {
+        const curr = src.playbackRate.value;
+        src.playbackRate.cancelScheduledValues(now);
+        src.playbackRate.setValueAtTime(curr, now);
+        src.playbackRate.exponentialRampToValueAtTime(curr * 0.94, now + rel);
+      });
       rampTo(voice.breathGain.gain, 0.0001, now, rel * 0.6);
     } else {
       voice.mainOsc.frequency.exponentialRampToValueAtTime(
@@ -748,11 +1061,13 @@ export class TorototAudioEngine {
     }
     try {
       if (voice.kind === 'soundfont') {
-        voice.source.stop();
+        voice.sources.forEach((src) => {
+          src.stop();
+          src.disconnect();
+        });
         voice.lfoOsc.stop();
         voice.driftOsc.stop();
         voice.breathSource.stop();
-        voice.source.disconnect();
         voice.lfoOsc.disconnect();
         voice.driftOsc.disconnect();
         voice.breathSource.disconnect();
@@ -773,14 +1088,74 @@ export class TorototAudioEngine {
     }
   }
 
+  public cancelPattern(): void {
+    if (this.patternTimers.length > 0) {
+      for (const id of this.patternTimers) {
+        window.clearTimeout(id);
+      }
+      this.patternTimers = [];
+    }
+    if (this.activePattern !== null) {
+      this.setActivePattern(null);
+      if (this.isBlowing) {
+        this.stopBlowing();
+      }
+    }
+  }
+
+  public playPattern(patternId: BlastPatternId): void {
+    if (this.disposed) return;
+    this.cancelPattern();
+    this.setActivePattern(patternId);
+
+    const steps = BLAST_PATTERNS[patternId];
+    let offsetMs = 0;
+
+    steps.forEach((step, idx) => {
+      const tStart = window.setTimeout(() => {
+        if (this.disposed || this.activePattern !== patternId) return;
+        this.startBlowing();
+      }, offsetMs);
+      this.patternTimers.push(tStart);
+
+      offsetMs += step.onMs;
+
+      const tStop = window.setTimeout(() => {
+        if (this.disposed || this.activePattern !== patternId) return;
+        this.stopBlowing();
+        if (idx === steps.length - 1) {
+          this.setActivePattern(null);
+          this.patternTimers = [];
+        }
+      }, offsetMs);
+      this.patternTimers.push(tStop);
+
+      offsetMs += step.offMs;
+    });
+  }
+
   public playTestBurst(): void {
     if (this.disposed) return;
+    this.cancelPattern();
     this.startBlowing();
     window.setTimeout(() => {
       if (this.isBlowing) {
         this.stopBlowing();
       }
     }, 680);
+  }
+
+  /** Copies live waveform samples (-1..1) for the real-time oscilloscope meter */
+  public getWaveformData(target: Float32Array): boolean {
+    if (!this.analyser || !this.timeDomainData || !this.ctx || this.ctx.state !== 'running') {
+      return false;
+    }
+    this.analyser.getFloatTimeDomainData(this.timeDomainData);
+    const len = Math.min(target.length, this.timeDomainData.length);
+    for (let i = 0; i < len; i++) {
+      target[i] = this.timeDomainData[i];
+    }
+    return true;
   }
 
   public sampleState(): TorototAudioState {
@@ -815,11 +1190,13 @@ export class TorototAudioEngine {
       intensity: this.lastIntensity,
       currentPitchHz: this.computeTargetFreq(profile),
       blowingDuration: this.isBlowing ? (performance.now() - this.blowStartPerf) / 1000 : 0,
+      blastNonce: this.blastNonce,
     };
   }
 
   public dispose(): void {
     this.disposed = true;
+    this.cancelPattern();
     this.isBlowing = false;
     this.stopVoiceImmediate();
     if (this.workletBlobUrl) {
@@ -833,6 +1210,7 @@ export class TorototAudioEngine {
     }
     this.realSampler.dispose();
     this.soundFont.dispose();
+    this.patternListeners.clear();
     if (this.ctx) {
       void this.ctx.close().catch(() => {
         // Ignore
@@ -841,5 +1219,6 @@ export class TorototAudioEngine {
     }
     this.periodicWaveCache.clear();
     this.curveCache.clear();
+    this.impulseCache.clear();
   }
 }

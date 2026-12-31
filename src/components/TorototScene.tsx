@@ -26,6 +26,7 @@ export interface TorototSceneProps {
   effectsEnabled: boolean;
   autoRotate: boolean;
   cameraRequest: { preset: CameraPresetId; nonce: number } | null;
+  confettiBurstNonce?: number;
   sampleAudioState: () => TorototAudioState;
   onIntensityUpdate?: (intensity: number, isBlowing: boolean) => void;
 }
@@ -64,6 +65,7 @@ export const TorototScene: React.FC<TorototSceneProps> = ({
   effectsEnabled,
   autoRotate,
   cameraRequest,
+  confettiBurstNonce = 0,
   sampleAudioState,
   onIntensityUpdate,
 }) => {
@@ -90,6 +92,7 @@ export const TorototScene: React.FC<TorototSceneProps> = ({
     target: CAMERA_PRESETS.hero.target.clone(),
   });
   const particleRef = useRef<TorototParticleSystem | null>(null);
+  const torototGroupRef = useRef<THREE.Group | null>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
 
   useEffect(() => {
@@ -135,6 +138,13 @@ export const TorototScene: React.FC<TorototSceneProps> = ({
       target: preset.target.clone(),
     };
   }, [cameraRequest]);
+
+  useEffect(() => {
+    if (!confettiBurstNonce || !effectsRef.current) return;
+    if (particleRef.current && torototGroupRef.current) {
+      particleRef.current.fireConfettiBurst(torototGroupRef.current, 32);
+    }
+  }, [confettiBurstNonce]);
 
   useEffect(() => {
     const container = mountRef.current;
@@ -264,6 +274,7 @@ export const TorototScene: React.FC<TorototSceneProps> = ({
     // Slight heroic upward tilt echoing the energetic diagonal in the reference photo
     torototGroup.rotation.z = 0.08;
     torototGroup.position.set(0, 0.14, 0);
+    torototGroupRef.current = torototGroup;
     torototPivot.add(torototGroup);
     scene.add(torototPivot);
 
@@ -363,7 +374,7 @@ export const TorototScene: React.FC<TorototSceneProps> = ({
       elapsed += delta;
 
       const audioState = sampleAudioRef.current();
-      const { intensity, isBlowing, currentPitchHz } = audioState;
+      const { intensity, isBlowing, currentPitchHz, blastNonce } = audioState;
 
       // Report intensity smoothly to UI bar (~24Hz max to avoid excessive renders)
       if (intensityCbRef.current && now - lastIntensityReport > 42) {
@@ -445,7 +456,19 @@ export const TorototScene: React.FC<TorototSceneProps> = ({
         effectsEnabled: effectsRef.current,
         isFestiveEnv: envRef.current === 'festive',
         accentHex: COLOR_MAP[colorIdRef.current].accentHex,
+        blastNonce,
       });
+
+      // Subtle low-end rumble on the horn pivot itself so strong blasts feel weighty
+      if (effectsRef.current && intensity > 0.18) {
+        const rumble = (intensity - 0.18) * 0.014;
+        torototPivot.position.x = Math.sin(elapsed * 58) * rumble;
+        torototPivot.position.y = Math.cos(elapsed * 47) * rumble * 0.7;
+      } else {
+        const kPivot = 1 - Math.exp(-16 * delta);
+        torototPivot.position.x += (0 - torototPivot.position.x) * kPivot;
+        torototPivot.position.y += (0 - torototPivot.position.y) * kPivot;
+      }
 
       controls.update();
       renderer.render(scene, camera);
@@ -489,6 +512,7 @@ export const TorototScene: React.FC<TorototSceneProps> = ({
       }
       materialsRef.current = null;
       particleRef.current = null;
+      torototGroupRef.current = null;
       controlsRef.current = null;
     };
   }, []);

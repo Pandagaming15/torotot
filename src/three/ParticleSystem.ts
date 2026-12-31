@@ -31,6 +31,17 @@ interface AirRibbon {
   phase: number;
 }
 
+interface ShockwaveRing {
+  mesh: THREE.Mesh;
+  mat: THREE.MeshBasicMaterial;
+  origin: THREE.Vector3;
+  dir: THREE.Vector3;
+  quat: THREE.Quaternion;
+  life: number;
+  maxLife: number;
+  active: boolean;
+}
+
 const CONFETTI_COLORS = [
   '#e62e36', // fiesta red
   '#ffc814', // sun yellow
@@ -98,6 +109,11 @@ export class TorototParticleSystem {
   private readonly sparkleGeo: THREE.OctahedronGeometry;
   private readonly sparkleMat: THREE.MeshBasicMaterial;
   private readonly sparkleSeeds: Array<{ base: THREE.Vector3; phase: number; speed: number }> = [];
+
+  // 5. Acoustic shockwave rings expanding from the flared bell on every blast onset
+  private readonly shockwaveGeo: THREE.RingGeometry;
+  private readonly shockwaves: ShockwaveRing[] = [];
+  private lastBlastNonce = 0;
 
   private spawnAccumulator = 0;
   private confettiAccumulator = 0;
@@ -250,6 +266,32 @@ export class TorototParticleSystem {
     }
     this.group.add(this.sparkleMesh);
 
+    // --- Expanding acoustic shockwave pressure rings ---
+    this.shockwaveGeo = new THREE.RingGeometry(0.76, 0.9, isLowEnd ? 32 : 48);
+    const ringPoolSize = isLowEnd ? 4 : 6;
+    for (let i = 0; i < ringPoolSize; i++) {
+      const mat = new THREE.MeshBasicMaterial({
+        color: '#e0f2fe',
+        transparent: true,
+        opacity: 0,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      const mesh = new THREE.Mesh(this.shockwaveGeo, mat);
+      mesh.visible = false;
+      this.group.add(mesh);
+      this.shockwaves.push({
+        mesh,
+        mat,
+        origin: new THREE.Vector3(),
+        dir: new THREE.Vector3(1, 0, 0),
+        quat: new THREE.Quaternion(),
+        life: 0,
+        maxLife: 0.72,
+        active: false,
+      });
+    }
+
     scene.add(this.group);
   }
 
@@ -273,6 +315,7 @@ export class TorototParticleSystem {
     effectsEnabled: boolean;
     isFestiveEnv: boolean;
     accentHex: string;
+    blastNonce?: number;
   }): void {
     const {
       torototGroup,
@@ -284,6 +327,7 @@ export class TorototParticleSystem {
       effectsEnabled,
       isFestiveEnv,
       accentHex,
+      blastNonce = 0,
     } = params;
 
     this.getBellBasis(torototGroup);
@@ -440,6 +484,31 @@ export class TorototParticleSystem {
     } else {
       this.sparkleMesh.visible = false;
     }
+
+    // 5. Update expanding acoustic shockwave pressure rings
+    if (blastNonce > this.lastBlastNonce) {
+      this.lastBlastNonce = blastNonce;
+      if (effectsEnabled) {
+        this.spawnShockwave(accentHex, isFestiveEnv);
+      }
+    }
+
+    for (const ring of this.shockwaves) {
+      if (!ring.active) continue;
+      ring.life += delta;
+      if (ring.life >= ring.maxLife) {
+        ring.active = false;
+        ring.mesh.visible = false;
+        continue;
+      }
+      const t = ring.life / ring.maxLife;
+      const eased = 1 - Math.pow(1 - t, 2.2);
+      ring.mesh.position.copy(ring.origin).addScaledVector(ring.dir, eased * 4.4);
+      ring.mesh.quaternion.copy(ring.quat);
+      const s = 0.72 + eased * 2.55;
+      ring.mesh.scale.set(s, s, 1);
+      ring.mat.opacity = (1 - t) * (1 - t) * (isFestiveEnv ? 0.56 : 0.34);
+    }
   }
 
   private spawnAirParticle(intensity: number, pitchFactor: number): void {
@@ -492,6 +561,32 @@ export class TorototParticleSystem {
     slot.active = true;
   }
 
+  private spawnShockwave(accentHex: string, isFestiveEnv: boolean): void {
+    const slot = this.shockwaves.find((r) => !r.active) ?? this.shockwaves[0];
+    if (!slot) return;
+    slot.active = true;
+    slot.life = 0;
+    slot.maxLife = 0.68;
+    slot.origin.copy(_originWorld);
+    slot.dir.copy(_dirWorld);
+    // Align RingGeometry normal (+Z) with horn bell forward direction (_dirWorld)
+    slot.quat.setFromUnitVectors(new THREE.Vector3(0, 0, 1), _dirWorld);
+    slot.mesh.position.copy(slot.origin);
+    slot.mesh.quaternion.copy(slot.quat);
+    slot.mesh.scale.setScalar(0.75);
+    slot.mat.color.set(isFestiveEnv ? accentHex : '#60a5fa').lerp(new THREE.Color('#ffffff'), 0.55);
+    slot.mat.opacity = isFestiveEnv ? 0.56 : 0.34;
+    slot.mesh.visible = true;
+  }
+
+  public fireConfettiBurst(torototGroup: THREE.Group, count = 28): void {
+    this.getBellBasis(torototGroup);
+    for (let i = 0; i < count; i++) {
+      this.spawnConfetti(1.0, 1.15);
+    }
+    this.spawnShockwave('#ffc814', true);
+  }
+
   public clearConfetti(): void {
     for (let i = 0; i < this.confettiCount; i++) {
       this.confettiPieces[i].active = false;
@@ -502,6 +597,10 @@ export class TorototParticleSystem {
       this.confettiMesh.setMatrixAt(i, _dummy.matrix);
     }
     this.confettiMesh.instanceMatrix.needsUpdate = true;
+    for (const r of this.shockwaves) {
+      r.active = false;
+      r.mesh.visible = false;
+    }
   }
 
   public dispose(scene: THREE.Scene): void {
@@ -517,5 +616,7 @@ export class TorototParticleSystem {
     this.confettiMat.dispose();
     this.sparkleGeo.dispose();
     this.sparkleMat.dispose();
+    this.shockwaveGeo.dispose();
+    this.shockwaves.forEach((r) => r.mat.dispose());
   }
 }

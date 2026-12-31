@@ -11,6 +11,12 @@ export type SoundProfileId = 'classic' | 'high' | 'low' | 'festive';
 
 export type AudioEngineMode = 'synth' | 'soundfont';
 
+export type ReverbPresetId = 'off' | 'street' | 'stadium' | 'valley';
+
+export type ChordModeId = 'single' | 'freight';
+
+export type BlastPatternId = 'double' | 'crossing' | 'fanfare';
+
 export type EnvironmentId = 'studio' | 'festive';
 
 export type CameraPresetId = 'hero' | 'bell' | 'mouthpiece' | 'side';

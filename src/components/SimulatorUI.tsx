@@ -18,8 +18,11 @@ import { COLOR_MAP } from '../types/torotot';
 import type { SoundFontStatus } from '../audio/TrumpetSoundFont';
 import type {
   AudioEngineMode,
+  BlastPatternId,
   CameraPresetId,
+  ChordModeId,
   EnvironmentId,
+  ReverbPresetId,
   SoundProfileId,
   TorototColorId,
 } from '../types/torotot';
@@ -32,6 +35,20 @@ interface SimulatorUIProps {
   onSelectEngineMode: (mode: AudioEngineMode) => void;
   profileId: SoundProfileId;
   onSelectProfile: (id: SoundProfileId) => void;
+  reverbPreset: ReverbPresetId;
+  onSelectReverbPreset: (preset: ReverbPresetId) => void;
+  reverbMix: number;
+  onChangeReverbMix: (mix: number) => void;
+  bassBoostDb: number;
+  onChangeBassBoost: (db: number) => void;
+  echoEnabled: boolean;
+  onToggleEcho: (enabled: boolean) => void;
+  chordMode: ChordModeId;
+  onChangeChordMode: (mode: ChordModeId) => void;
+  activePattern: BlastPatternId | null;
+  onPlayPattern: (pattern: BlastPatternId) => void;
+  onFireConfetti: () => void;
+  getWaveformData: (target: Float32Array) => boolean;
   volume: number;
   onChangeVolume: (v: number) => void;
   pitchSemitones: number;
@@ -61,6 +78,20 @@ export const SimulatorUI: React.FC<SimulatorUIProps> = ({
   onSelectEngineMode,
   profileId,
   onSelectProfile,
+  reverbPreset,
+  onSelectReverbPreset,
+  reverbMix,
+  onChangeReverbMix,
+  bassBoostDb,
+  onChangeBassBoost,
+  echoEnabled,
+  onToggleEcho,
+  chordMode,
+  onChangeChordMode,
+  activePattern,
+  onPlayPattern,
+  onFireConfetti,
+  getWaveformData,
   volume,
   onChangeVolume,
   pitchSemitones,
@@ -361,9 +392,12 @@ export const SimulatorUI: React.FC<SimulatorUIProps> = ({
                 <TorototControls
                   isBlowing={isBlowing}
                   intensity={intensity}
+                  activePattern={activePattern}
                   environment={environment}
                   accentHex={accentHex}
                   blowButtonHandlers={blowButtonHandlers}
+                  onPlayPattern={onPlayPattern}
+                  onFireConfetti={onFireConfetti}
                 />
                 {/* Quick inline color dots directly accessible under Play on desktop/tablet */}
                 <div className="flex items-center justify-center gap-2 pt-0.5">
@@ -386,9 +420,12 @@ export const SimulatorUI: React.FC<SimulatorUIProps> = ({
                 <TorototControls
                   isBlowing={isBlowing}
                   intensity={intensity}
+                  activePattern={activePattern}
                   environment={environment}
                   accentHex={accentHex}
                   blowButtonHandlers={blowButtonHandlers}
+                  onPlayPattern={onPlayPattern}
+                  onFireConfetti={onFireConfetti}
                 />
               </div>
             )}
@@ -399,13 +436,24 @@ export const SimulatorUI: React.FC<SimulatorUIProps> = ({
                   engineMode={engineMode}
                   soundfontStatus={soundfontStatus}
                   profileId={profileId}
+                  reverbPreset={reverbPreset}
+                  reverbMix={reverbMix}
+                  bassBoostDb={bassBoostDb}
+                  echoEnabled={echoEnabled}
+                  chordMode={chordMode}
                   volume={volume}
                   pitchSemitones={pitchSemitones}
                   muted={muted}
                   environment={environment}
                   accentHex={accentHex}
+                  getWaveformData={getWaveformData}
                   onSelectEngineMode={onSelectEngineMode}
                   onSelectProfile={onSelectProfile}
+                  onSelectReverbPreset={onSelectReverbPreset}
+                  onChangeReverbMix={onChangeReverbMix}
+                  onChangeBassBoost={onChangeBassBoost}
+                  onToggleEcho={onToggleEcho}
+                  onChangeChordMode={onChangeChordMode}
                   onChangeVolume={onChangeVolume}
                   onChangePitch={onChangePitch}
                   onTestSound={onTestSound}
@@ -413,9 +461,12 @@ export const SimulatorUI: React.FC<SimulatorUIProps> = ({
                 <TorototControls
                   isBlowing={isBlowing}
                   intensity={intensity}
+                  activePattern={activePattern}
                   environment={environment}
                   accentHex={accentHex}
                   blowButtonHandlers={blowButtonHandlers}
+                  onPlayPattern={onPlayPattern}
+                  onFireConfetti={onFireConfetti}
                 />
               </div>
             )}
